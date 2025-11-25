@@ -1,0 +1,168 @@
+# FPL Optimizer - Gamma Environment
+# Local docker-compose for testing gamma-like environment
+#
+# Usage:
+#   docker-compose -f deploy/gamma/docker-compose.yml up -d
+#
+# This simulates gamma environment locally before deploying to cloud.
+
+version: '3.8'
+
+services:
+  # ==========================================================================
+  # Backend API
+  # ==========================================================================
+  api:
+    build:
+      context: ../../backend
+      dockerfile: lambdas/api/Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      - ENV=gamma
+      - LOG_LEVEL=INFO
+      - LOG_FORMAT=json
+      # Database
+      - DB_TYPE=postgres
+      - DB_POSTGRES_HOST=postgres
+      - DB_POSTGRES_PORT=5432
+      - DB_POSTGRES_DB=fpl_optimizer
+      - DB_POSTGRES_USER=fpl_user
+      - DB_POSTGRES_PASSWORD=fpl_password
+      - DB_POSTGRES_SSL_MODE=disable
+      # Storage (MinIO)
+      - STORAGE_TYPE=minio
+      - STORAGE_ENDPOINT_URL=http://minio:9000
+      - STORAGE_RAW_BUCKET=fpl-raw
+      - STORAGE_REFINED_BUCKET=fpl-refined
+      - STORAGE_MODELS_BUCKET=fpl-models
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=minioadmin
+      # FPL API
+      - FPL_RATE_LIMIT_PER_MINUTE=30
+      # API
+      - API_PORT=8001
+      - API_DEBUG=false
+      - API_CORS_ORIGINS=http://localhost:3000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - fpl-network
+
+  # ==========================================================================
+  # Frontend
+  # ==========================================================================
+  frontend:
+    build:
+      context: ../../frontend/webapp
+      dockerfile: ../../deploy/gamma/Dockerfile.frontend
+      args:
+        - VITE_ENV=gamma
+        - VITE_API_BASE_URL=http://localhost:8001
+    ports:
+      - "3000:80"
+    depends_on:
+      - api
+    networks:
+      - fpl-network
+
+  # ==========================================================================
+  # PostgreSQL Database
+  # ==========================================================================
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      - POSTGRES_USER=fpl_user
+      - POSTGRES_PASSWORD=fpl_password
+      - POSTGRES_DB=fpl_optimizer
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fpl_user -d fpl_optimizer"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fpl-network
+
+  # ==========================================================================
+  # MinIO (S3-compatible object storage)
+  # ==========================================================================
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"   # API
+      - "9001:9001"   # Console
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - fpl-network
+
+  # MinIO bucket initialization
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin;
+      mc mb local/fpl-raw --ignore-existing;
+      mc mb local/fpl-refined --ignore-existing;
+      mc mb local/fpl-models --ignore-existing;
+      mc mb local/fpl-batch --ignore-existing;
+      exit 0;
+      "
+    networks:
+      - fpl-network
+
+  # ==========================================================================
+  # ML Training Container (optional - for local gamma training)
+  # ==========================================================================
+  ml-trainer:
+    build:
+      context: ../../backend
+      dockerfile: ../deploy/gamma/Dockerfile.training
+    environment:
+      - ENV=gamma
+      - ML_TRAINING_ENV=gamma
+      - ML_SAMPLE_FRACTION=0.5
+      - ML_TRAINING_EPOCHS=50
+      - STORAGE_ENDPOINT_URL=http://minio:9000
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=minioadmin
+    depends_on:
+      - minio
+    profiles:
+      - training  # Only start with --profile training
+    networks:
+      - fpl-network
+
+volumes:
+  postgres_data:
+  minio_data:
+
+networks:
+  fpl-network:
+    driver: bridge
+

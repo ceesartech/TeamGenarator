@@ -1,0 +1,62 @@
+# FPL Optimizer ML Training - Gamma Environment
+# Optimized for cost-effective training on container platforms
+
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python dependencies
+COPY optimizer/pyproject.toml optimizer/
+COPY sagemaker/training/requirements.txt training/
+
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -e optimizer/ && \
+    pip install --no-cache-dir -r training/requirements.txt 2>/dev/null || \
+    pip install --no-cache-dir xgboost scikit-learn pandas pyarrow boto3 joblib
+
+# Copy training code
+COPY sagemaker/training/ training/
+COPY optimizer/src/fpl_opt/ fpl_opt/
+
+# Set Python path
+ENV PYTHONPATH=/app:/app/optimizer/src
+
+# Training script wrapper
+COPY <<'EOF' /app/train.sh
+#!/bin/bash
+set -e
+
+echo "=== FPL Optimizer ML Training (Gamma) ==="
+echo "Environment: ${ML_TRAINING_ENV:-gamma}"
+echo "Sample fraction: ${ML_SAMPLE_FRACTION:-0.5}"
+echo "Epochs: ${ML_TRAINING_EPOCHS:-50}"
+
+# Run xPts training
+echo "Training xPts model..."
+python training/train_xpts_xgb.py \
+    --sample-fraction ${ML_SAMPLE_FRACTION:-0.5} \
+    --epochs ${ML_TRAINING_EPOCHS:-50} \
+    --output-dir /app/models/xpts
+
+# Run minutes training
+echo "Training minutes model..."
+python training/train_minutes_xgb.py \
+    --sample-fraction ${ML_SAMPLE_FRACTION:-0.5} \
+    --epochs ${ML_TRAINING_EPOCHS:-50} \
+    --output-dir /app/models/minutes
+
+echo "Training complete!"
+ls -la /app/models/
+EOF
+
+RUN chmod +x /app/train.sh
+
+# Default command runs training
+CMD ["/app/train.sh"]
+

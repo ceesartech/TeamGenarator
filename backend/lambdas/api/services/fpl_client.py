@@ -38,15 +38,48 @@ class FPLNotFoundError(FPLClientError):
 @dataclass
 class FPLSession:
     """Stores FPL session data after authentication."""
-    session_cookie: str
+    session_cookie: str  # Can be pl_profile (old) or access_token (new)
     csrf_token: str
     user_id: int
     expires_at: Optional[datetime] = None
+    # Additional cookies that may be needed
+    cookies: Optional[Dict[str, str]] = None
+    # New JWT-based auth
+    access_token: Optional[str] = None
+    refresh_token: Optional[str] = None
+    auth_type: str = "cookie"  # "cookie" (old) or "jwt" (new)
     
     def is_expired(self) -> bool:
         if self.expires_at is None:
             return False
         return datetime.now(timezone.utc) > self.expires_at
+    
+    def get_cookie_header(self) -> str:
+        """Build the cookie header string for requests."""
+        parts = []
+        
+        # New JWT-based auth - include access_token in cookies
+        if self.access_token:
+            parts.append(f"access_token={self.access_token}")
+        if self.refresh_token:
+            parts.append(f"refresh_token={self.refresh_token}")
+            
+        # Old-style pl_profile cookie
+        if self.session_cookie and not self.access_token:
+            parts.append(f"pl_profile={self.session_cookie}")
+            
+        # Any additional cookies
+        if self.cookies:
+            for key, value in self.cookies.items():
+                if key not in ["pl_profile", "access_token", "refresh_token"]:
+                    parts.append(f"{key}={value}")
+        return "; ".join(parts)
+    
+    def get_auth_header(self) -> Optional[str]:
+        """Get Authorization header for JWT auth."""
+        if self.access_token:
+            return f"Bearer {self.access_token}"
+        return None
 
 
 class FPLClient:
@@ -96,6 +129,7 @@ class FPLClient:
         self.timeout = aiohttp.ClientTimeout(total=timeout)
         self._session: Optional[FPLSession] = None
         self._http_session: Optional[aiohttp.ClientSession] = None
+        self._cookie_jar: Optional[aiohttp.CookieJar] = None
         
         # Cache for bootstrap data
         self._bootstrap_cache: Optional[Dict[str, Any]] = None
@@ -128,6 +162,10 @@ class FPLClient:
         """
         Authenticate with FPL using email and password.
         Returns a session object that can be used for authenticated requests.
+        
+        Note: FPL authentication is complex and may require additional steps.
+        This implementation follows the standard flow but may need updates
+        if FPL changes their login process.
         """
         email = email or self.email
         password = password or self.password
@@ -135,62 +173,219 @@ class FPLClient:
         if not email or not password:
             raise FPLAuthError("Email and password are required for authentication")
         
-        session = self._get_session()
-        
-        # FPL uses a standard login flow with CSRF token
-        headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; FPLOptimizer/1.0)",
-            "Accept": "application/json, text/plain, */*",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Origin": "https://fantasy.premierleague.com",
-            "Referer": "https://fantasy.premierleague.com/",
-        }
-        
-        payload = {
-            "login": email,
-            "password": password,
-            "app": "plfpl-web",
-            "redirect_uri": "https://fantasy.premierleague.com/",
-        }
-        
-        try:
-            async with session.post(
-                self.LOGIN_URL,
-                data=payload,
-                headers=headers,
-                allow_redirects=False
-            ) as response:
-                if response.status not in (200, 302):
-                    logger.warning(f"FPL login failed with status {response.status}")
-                    raise FPLAuthError(f"Login failed with status {response.status}")
-                
-                # Extract cookies
-                cookies = response.cookies
-                pl_profile = cookies.get("pl_profile")
-                
-                if not pl_profile:
-                    raise FPLAuthError("Failed to obtain session cookie")
-                
-                # Try to extract user ID from cookie or subsequent call
-                user_id = 0
-                csrf_token = ""
-                
-                self._session = FPLSession(
-                    session_cookie=pl_profile.value,
-                    csrf_token=csrf_token,
-                    user_id=user_id,
-                )
-                
-                logger.info("Successfully authenticated with FPL")
-                return self._session
-                
-        except aiohttp.ClientError as e:
-            logger.error(f"Network error during FPL authentication: {e}")
-            raise FPLClientError(f"Network error: {e}") from e
+        # Create a new session with cookie jar to properly track cookies
+        jar = aiohttp.CookieJar()
+        async with aiohttp.ClientSession(cookie_jar=jar, timeout=self.timeout) as session:
+            
+            # Step 1: Get the login page first to get any required cookies/tokens
+            login_page_headers = {
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            }
+            
+            try:
+                async with session.get(
+                    "https://users.premierleague.com/accounts/login/",
+                    headers=login_page_headers,
+                ) as login_page:
+                    logger.info(f"Login page status: {login_page.status}")
+            except Exception as e:
+                logger.warning(f"Could not fetch login page: {e}")
+            
+            # Step 2: Submit login form
+            login_headers = {
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://users.premierleague.com",
+                "Referer": "https://users.premierleague.com/accounts/login/",
+            }
+            
+            payload = {
+                "login": email,
+                "password": password,
+                "app": "plfpl-web",
+                "redirect_uri": "https://fantasy.premierleague.com/",
+            }
+            
+            try:
+                async with session.post(
+                    self.LOGIN_URL,
+                    data=payload,
+                    headers=login_headers,
+                    allow_redirects=True
+                ) as response:
+                    logger.info(f"FPL login response status: {response.status}")
+                    logger.info(f"FPL login final URL: {response.url}")
+                    
+                    # Check cookies from the cookie jar
+                    fpl_url = "https://fantasy.premierleague.com"
+                    from yarl import URL
+                    cookies_for_fpl = jar.filter_cookies(URL(fpl_url))
+                    logger.info(f"Cookies for FPL domain: {list(cookies_for_fpl.keys())}")
+                    
+                    # Also check users.premierleague.com cookies
+                    users_url = "https://users.premierleague.com"
+                    cookies_for_users = jar.filter_cookies(URL(users_url))
+                    logger.info(f"Cookies for users domain: {list(cookies_for_users.keys())}")
+                    
+                    # Look for pl_profile in any domain
+                    pl_profile = None
+                    for cookie in jar:
+                        logger.info(f"Cookie: {cookie.key} = {cookie.value[:20]}... (domain: {cookie.get('domain', 'unknown')})")
+                        if cookie.key == "pl_profile":
+                            pl_profile = cookie.value
+                            break
+                    
+                    if not pl_profile:
+                        # Check response text for error messages
+                        response_text = await response.text()
+                        
+                        if "incorrect" in response_text.lower() or "invalid" in response_text.lower():
+                            raise FPLAuthError("Invalid email or password. Please check your FPL credentials.")
+                        
+                        if "too many" in response_text.lower() or "rate" in response_text.lower():
+                            raise FPLAuthError("Too many login attempts. Please wait a few minutes and try again.")
+                        
+                        # Log part of response for debugging
+                        logger.warning(f"Login response (first 500 chars): {response_text[:500]}")
+                        
+                        raise FPLAuthError(
+                            "FPL login failed. Please verify: "
+                            "1) You're using your EMAIL (not username) for login, "
+                            "2) Your password is correct, "
+                            "3) You don't have 2FA enabled on your FPL account."
+                        )
+                    
+                    self._session = FPLSession(
+                        session_cookie=pl_profile,
+                        csrf_token="",
+                        user_id=0,
+                    )
+                    
+                    # Store the cookie jar for future requests
+                    self._cookie_jar = jar
+                    
+                    logger.info("Successfully authenticated with FPL")
+                    return self._session
+                    
+            except FPLAuthError:
+                raise
+            except aiohttp.ClientError as e:
+                logger.error(f"Network error during FPL authentication: {e}")
+                raise FPLClientError(f"Network error: {e}") from e
+            except Exception as e:
+                logger.error(f"Unexpected error during FPL authentication: {e}")
+                raise FPLAuthError(f"Authentication failed: {e}") from e
     
     def is_authenticated(self) -> bool:
         """Check if we have a valid session."""
         return self._session is not None and not self._session.is_expired()
+    
+    def set_session_cookies(
+        self,
+        pl_profile: Optional[str] = None,
+        additional_cookies: Optional[Dict[str, str]] = None,
+        user_id: Optional[int] = None,
+        access_token: Optional[str] = None,
+        refresh_token: Optional[str] = None,
+    ) -> FPLSession:
+        """
+        Set session cookies/tokens directly, bypassing the login process.
+        
+        This allows users to provide their session data extracted from
+        their browser after manually logging in to FPL.
+        
+        FPL now uses JWT tokens (access_token, refresh_token) instead of
+        the old pl_profile cookie. Both are supported for compatibility.
+        
+        How to get tokens from browser:
+        1. Log in to fantasy.premierleague.com in your browser
+        2. Open Developer Tools (F12)
+        3. Go to Console tab
+        4. Run: document.cookie (and find access_token)
+        
+        Args:
+            pl_profile: The old pl_profile cookie value (deprecated)
+            additional_cookies: Optional dict of other cookies
+            user_id: Optional user ID (can be extracted from token)
+            access_token: JWT access token (new FPL auth method)
+            refresh_token: JWT refresh token (new FPL auth method)
+        
+        Returns:
+            The created FPLSession
+        """
+        auth_type = "jwt" if access_token else "cookie"
+        
+        # Try to extract user_id from access_token JWT
+        if user_id is None and access_token:
+            try:
+                import json
+                import base64
+                # JWT is base64 encoded, split by dots
+                parts = access_token.split('.')
+                if len(parts) >= 2:
+                    # Decode the payload (second part)
+                    payload = parts[1]
+                    # Add padding if needed
+                    padding = 4 - len(payload) % 4
+                    if padding != 4:
+                        payload += '=' * padding
+                    decoded = base64.urlsafe_b64decode(payload)
+                    token_data = json.loads(decoded)
+                    # The sub field contains the user ID
+                    user_id_str = token_data.get("sub", "")
+                    logger.info(f"JWT sub (user identifier): {user_id_str}")
+                    # Also extract p1.rid which might be the FPL user ID
+                    rid = token_data.get("p1.rid", "")
+                    logger.info(f"JWT p1.rid: {rid}")
+            except Exception as e:
+                logger.warning(f"Could not extract user_id from access_token: {e}")
+        
+        # Try to extract user_id from pl_profile if not provided and no JWT
+        if user_id is None and pl_profile and not access_token:
+            try:
+                import json
+                import urllib.parse
+                decoded = urllib.parse.unquote(pl_profile)
+                profile_data = json.loads(decoded)
+                user_id = profile_data.get("pl", {}).get("id", 0)
+                logger.info(f"Extracted user_id from pl_profile: {user_id}")
+            except Exception as e:
+                logger.warning(f"Could not extract user_id from pl_profile: {e}")
+        
+        if user_id is None:
+            user_id = 0
+        
+        self._session = FPLSession(
+            session_cookie=pl_profile or "",
+            csrf_token=additional_cookies.get("csrftoken", "") if additional_cookies else "",
+            user_id=user_id,
+            cookies=additional_cookies,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            auth_type=auth_type,
+        )
+        
+        logger.info(f"Session set (auth_type: {auth_type}, user_id: {user_id})")
+        return self._session
+    
+    def get_session_info(self) -> Optional[Dict[str, Any]]:
+        """
+        Get information about the current session.
+        Useful for debugging and displaying session status in UI.
+        """
+        if not self._session:
+            return None
+        
+        return {
+            "authenticated": self.is_authenticated(),
+            "user_id": self._session.user_id,
+            "has_csrf_token": bool(self._session.csrf_token),
+            "has_cookies": bool(self._session.cookies),
+            "is_expired": self._session.is_expired(),
+        }
     
     # ============ Public Endpoints ============
     
@@ -204,21 +399,60 @@ class FPLClient:
     ) -> Dict[str, Any]:
         """Make a request to the FPL API."""
         url = f"{self.base_url}{endpoint}"
-        session = self._get_session()
         
         headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; FPLOptimizer/1.0)",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Origin": "https://fantasy.premierleague.com",
+            "Referer": "https://fantasy.premierleague.com/",
         }
         
+        # For authenticated requests, add cookies/tokens
         if authenticated:
             if not self.is_authenticated():
-                await self.authenticate()
-            if self._session:
-                headers["Cookie"] = f"pl_profile={self._session.session_cookie}"
+                # Try to authenticate, but this may fail due to anti-bot
+                # If we have manual cookies set, this will use them
+                if not self._session:
+                    raise FPLAuthError(
+                        "Not authenticated. Please provide your access_token via 'Set Cookies' in Settings."
+                    )
+            
+            # Use the cookie jar if available (from automated login)
+            if self._cookie_jar:
+                async with aiohttp.ClientSession(cookie_jar=self._cookie_jar, timeout=self.timeout) as auth_session:
+                    try:
+                        # Add CSRF header if we have it
+                        if self._session and self._session.csrf_token:
+                            headers["X-CSRFToken"] = self._session.csrf_token
+                        
+                        async with auth_session.request(
+                            method,
+                            url,
+                            headers=headers,
+                            json=data if method in ("POST", "PUT", "PATCH") else None,
+                            **kwargs
+                        ) as response:
+                            return await self._handle_response(response, endpoint)
+                    except aiohttp.ClientError as e:
+                        logger.error(f"FPL API request failed: {e}")
+                        raise FPLClientError(f"Request failed: {e}") from e
+            
+            # Use manual cookies/tokens from session
+            elif self._session:
+                # Add cookies
+                headers["Cookie"] = self._session.get_cookie_header()
+                
+                # Add Authorization header for JWT auth
+                auth_header = self._session.get_auth_header()
+                if auth_header:
+                    headers["Authorization"] = auth_header
+                    
                 if self._session.csrf_token:
                     headers["X-CSRFToken"] = self._session.csrf_token
         
+        # Make the request
+        session = self._get_session()
         try:
             async with session.request(
                 method,
@@ -227,20 +461,44 @@ class FPLClient:
                 json=data if method in ("POST", "PUT", "PATCH") else None,
                 **kwargs
             ) as response:
-                if response.status == 404:
-                    raise FPLNotFoundError(f"Resource not found: {endpoint}")
-                if response.status == 429:
-                    raise FPLRateLimitError("Rate limit exceeded. Please wait before retrying.")
-                if response.status == 401:
-                    self._session = None  # Clear invalid session
-                    raise FPLAuthError("Authentication required or session expired")
-                
-                response.raise_for_status()
-                return await response.json()
+                return await self._handle_response(response, endpoint)
                 
         except aiohttp.ClientError as e:
             logger.error(f"FPL API request failed: {e}")
             raise FPLClientError(f"Request failed: {e}") from e
+    
+    async def _handle_response(self, response: aiohttp.ClientResponse, endpoint: str) -> Dict[str, Any]:
+        """Handle API response, checking for errors."""
+        if response.status == 404:
+            raise FPLNotFoundError(f"Resource not found: {endpoint}")
+        if response.status == 429:
+            raise FPLRateLimitError("Rate limit exceeded. Please wait before retrying.")
+        if response.status == 401:
+            self._session = None
+            self._cookie_jar = None
+            raise FPLAuthError("Authentication required or session expired. Please refresh your cookies.")
+        if response.status == 403:
+            raise FPLAuthError("Access forbidden. Your session may have expired. Please refresh your cookies.")
+        
+        # For non-JSON responses (like some error pages)
+        content_type = response.headers.get("Content-Type", "")
+        if response.status >= 400:
+            text = await response.text()
+            logger.error(f"API error {response.status}: {text[:500]}")
+            raise FPLClientError(f"API error {response.status}: {text[:200]}")
+        
+        if "application/json" not in content_type:
+            text = await response.text()
+            logger.warning(f"Non-JSON response: {text[:200]}")
+            # Try to parse anyway
+            try:
+                import json
+                return json.loads(text)
+            except:
+                raise FPLClientError(f"Unexpected response format: {text[:200]}")
+        
+        response.raise_for_status()
+        return await response.json()
     
     async def get_bootstrap(self, force_refresh: bool = False) -> Dict[str, Any]:
         """
@@ -359,23 +617,80 @@ class FPLClient:
             raise FPLClientError("Team ID is required")
         
         if not self.is_authenticated():
-            await self.authenticate()
+            raise FPLAuthError(
+                "Not authenticated. Please set your session cookies first. "
+                "Go to Settings → Set Cookies and paste your pl_profile cookie."
+            )
+        
+        current_gw = await self.get_current_gameweek()
         
         payload = {
             "confirmed": True,
             "entry": team_id,
-            "event": await self.get_current_gameweek(),
+            "event": current_gw,
             "transfers": transfers,
         }
         
         if chip:
             payload["chip"] = chip
         
-        return await self._request(
-            "/transfers/",
-            method="POST",
-            authenticated=True,
-            data=payload,
+        logger.info(f"Making transfers: {len(transfers)} transfer(s) for team {team_id}, GW {current_gw}")
+        logger.debug(f"Transfer payload: {payload}")
+        
+        try:
+            result = await self._request(
+                "/transfers/",
+                method="POST",
+                authenticated=True,
+                data=payload,
+            )
+            logger.info(f"Transfer successful: {result}")
+            return result
+        except FPLAuthError as e:
+            logger.error(f"Transfer auth error: {e}")
+            raise FPLAuthError(
+                "Transfer failed due to authentication. Your session may have expired. "
+                "Please refresh your cookies from your browser and try again."
+            )
+        except FPLClientError as e:
+            logger.error(f"Transfer failed: {e}")
+            raise
+    
+    async def make_transfers_with_cookies(
+        self,
+        transfers: List[Dict[str, int]],
+        pl_profile_cookie: str,
+        additional_cookies: Optional[Dict[str, str]] = None,
+        chip: Optional[str] = None,
+        team_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Make transfers using directly provided cookies.
+        
+        This is a convenience method that sets cookies and makes transfers
+        in one call, useful for one-off transfer operations.
+        
+        Args:
+            transfers: List of {"element_in": id, "element_out": id}
+            pl_profile_cookie: The pl_profile cookie from browser
+            additional_cookies: Optional dict of other cookies (csrftoken, etc.)
+            chip: Optional chip to play
+            team_id: Team ID (uses default if not provided)
+        
+        Returns:
+            Response from FPL API
+        """
+        # Set the cookies
+        self.set_session_cookies(
+            pl_profile=pl_profile_cookie,
+            additional_cookies=additional_cookies,
+        )
+        
+        # Make the transfers
+        return await self.make_transfers(
+            transfers=transfers,
+            chip=chip,
+            team_id=team_id,
         )
     
     async def set_lineup(

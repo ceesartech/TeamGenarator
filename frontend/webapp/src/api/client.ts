@@ -1,6 +1,7 @@
-import axios, { AxiosInstance, AxiosError } from 'axios'
+import axios, { AxiosInstance, AxiosError, InternalAxiosRequestConfig } from 'axios'
 
 const API_BASE = import.meta.env.VITE_API_BASE || ''
+const SESSION_TOKEN_KEY = 'fpl_session_token'
 
 export const apiClient: AxiosInstance = axios.create({
   baseURL: API_BASE,
@@ -14,15 +15,43 @@ interface ApiErrorResponse {
   detail?: string
 }
 
+// Request interceptor to add session token
+apiClient.interceptors.request.use(
+  (config: InternalAxiosRequestConfig) => {
+    const token = localStorage.getItem(SESSION_TOKEN_KEY)
+    if (token) {
+      // Add as query parameter (FastAPI expects it this way based on our endpoint definition)
+      config.params = {
+        ...config.params,
+        'X-Session-Token': token,
+      }
+    }
+    return config
+  },
+  (error) => Promise.reject(error)
+)
+
 // Response interceptor for error handling
 apiClient.interceptors.response.use(
   (response) => response,
   (error: AxiosError<ApiErrorResponse>) => {
     const message = error.response?.data?.detail || error.message || 'An error occurred'
     console.error('API Error:', message)
+    
+    // If we get a 401 (session expired), clear the session token
+    if (error.response?.status === 401) {
+      localStorage.removeItem(SESSION_TOKEN_KEY)
+      console.warn('Session expired - token cleared')
+    }
+    
     return Promise.reject(error)
   }
 )
+
+// Helper to get current session token
+export const getSessionToken = (): string | null => {
+  return localStorage.getItem(SESSION_TOKEN_KEY)
+}
 
 // Types
 export interface Player {
@@ -235,6 +264,37 @@ export interface ScheduleStatus {
   next_deadline?: string
 }
 
+// Suggestions
+export interface PlayerSuggestion {
+  player_id: number
+  name: string
+  position: string
+  club_id: number
+  price: number
+  action: 'keep' | 'sell' | 'captain_pick'
+  reason: string
+  priority: number
+}
+
+export interface OptimizationSuggestions {
+  budget: number
+  free_transfers: number
+  bank: number
+  team_value: number
+  players_to_keep: PlayerSuggestion[]
+  players_to_sell: PlayerSuggestion[]
+  captain_picks: PlayerSuggestion[]
+  suggested_horizon: number
+  suggested_discount: number
+  recommended_transfers: number
+  max_hits_recommended: number
+  transfer_urgency: 'none' | 'low' | 'medium' | 'high' | 'critical'
+  chip_to_consider?: string
+  chip_reason?: string
+  team_health_score: number
+  summary: string
+}
+
 // API functions
 export const api = {
   // Health
@@ -324,70 +384,140 @@ export const api = {
     return data
   },
 
-  getAccountStatus: async (sessionToken?: string): Promise<AccountStatus> => {
-    const headers = sessionToken ? { 'X-Session-Token': sessionToken } : {}
-    const { data } = await apiClient.get('/api/v1/account/status', { 
-      headers,
-      params: sessionToken ? { 'X-Session-Token': sessionToken } : {},
-    })
+  getAccountStatus: async (): Promise<AccountStatus> => {
+    const { data } = await apiClient.get('/api/v1/account/status')
     return data
   },
 
-  logout: async (sessionToken: string): Promise<{ status: string; message: string }> => {
-    const { data } = await apiClient.delete('/api/v1/account/logout', {
-      params: { 'X-Session-Token': sessionToken },
+  logout: async (): Promise<{ status: string; message: string }> => {
+    const { data } = await apiClient.delete('/api/v1/account/logout')
+    return data
+  },
+
+  // Token-based Authentication (FPL now uses JWT)
+  setCookies: async (
+    teamId: number,
+    accessToken: string,
+    refreshToken?: string,
+  ): Promise<{
+    success: boolean
+    session_token: string
+    team_id: number
+    user_id?: number
+    auth_type: string
+    message: string
+    authenticated: boolean
+  }> => {
+    const params: Record<string, any> = {
+      team_id: teamId,
+      access_token: accessToken,
+    }
+    if (refreshToken) {
+      params.refresh_token = refreshToken
+    }
+    const { data } = await apiClient.post('/api/v1/account/set-cookies', null, { params })
+    return data
+  },
+
+  validateCookies: async (): Promise<{
+    valid: boolean
+    message: string
+    team_id?: number
+    players_count?: number
+    bank?: number
+    free_transfers?: number
+  }> => {
+    const { data } = await apiClient.post('/api/v1/account/validate-cookies')
+    return data
+  },
+
+  getCookieInstructions: async (): Promise<{
+    title: string
+    steps: string[]
+    required_cookies: string[]
+    optional_cookies: string[]
+    notes: string[]
+  }> => {
+    const { data } = await apiClient.get('/api/v1/account/cookie-instructions')
+    return data
+  },
+
+  applyTransfersWithCookies: async (
+    transfersIn: number[],
+    transfersOut: number[],
+    useWildcard?: boolean,
+    useFreehit?: boolean
+  ): Promise<{
+    success: boolean
+    message: string
+    transfers_made: number
+    chip_used?: string
+    response?: any
+  }> => {
+    const { data } = await apiClient.post('/api/v1/account/apply-transfers-with-cookies', null, {
+      params: {
+        transfers_in: transfersIn,
+        transfers_out: transfersOut,
+        use_wildcard: useWildcard || false,
+        use_freehit: useFreehit || false,
+      },
+      paramsSerializer: {
+        // Handle array params properly
+        serialize: (params) => {
+          const searchParams = new URLSearchParams()
+          Object.entries(params).forEach(([key, value]) => {
+            if (Array.isArray(value)) {
+              value.forEach(v => searchParams.append(key, String(v)))
+            } else {
+              searchParams.append(key, String(value))
+            }
+          })
+          return searchParams.toString()
+        }
+      }
     })
     return data
   },
 
   // Chip Strategy
-  getChipStatus: async (sessionToken?: string): Promise<ChipStatus> => {
-    const params = sessionToken ? { 'X-Session-Token': sessionToken } : {}
-    const { data } = await apiClient.get('/api/v1/chips/status', { params })
+  getChipStatus: async (): Promise<ChipStatus> => {
+    const { data } = await apiClient.get('/api/v1/chips/status')
     return data
   },
 
   getChipStrategy: async (
     currentGameweek: number, 
-    horizon?: number, 
-    sessionToken?: string
+    horizon?: number
   ): Promise<ChipStrategyResponse> => {
-    const params: Record<string, unknown> = { 
-      current_gameweek: currentGameweek 
-    }
-    if (horizon) params.horizon = horizon
-    if (sessionToken) params['X-Session-Token'] = sessionToken
-    
     const { data } = await apiClient.post('/api/v1/chips/strategy', {
       current_gameweek: currentGameweek,
       horizon: horizon || 10,
-    }, { params })
+    })
     return data
   },
 
-  // Smart Optimization
-  optimizeSmart: async (
-    request: SmartOptimizeRequest,
-    sessionToken?: string
-  ): Promise<SmartOptimizeResponse> => {
-    const params = sessionToken ? { 'X-Session-Token': sessionToken } : {}
-    const { data } = await apiClient.post('/api/v1/optimize/smart', request, { params })
+  // Smart Optimization (session token added automatically by interceptor)
+  optimizeSmart: async (request: SmartOptimizeRequest): Promise<SmartOptimizeResponse> => {
+    const { data } = await apiClient.post('/api/v1/optimize/smart', request)
     return data
   },
 
   // Scheduler
-  getSchedulerStatus: async (sessionToken?: string): Promise<ScheduleStatus> => {
-    const params = sessionToken ? { 'X-Session-Token': sessionToken } : {}
-    const { data } = await apiClient.get('/api/v1/scheduler/status', { params })
+  getSchedulerStatus: async (): Promise<ScheduleStatus> => {
+    const { data } = await apiClient.get('/api/v1/scheduler/status')
     return data
   },
 
   configureScheduler: async (
-    config: ScheduleConfig,
-    sessionToken?: string
+    config: ScheduleConfig
   ): Promise<{ status: string; message: string; config: ScheduleConfig }> => {
-    const params = sessionToken ? { 'X-Session-Token': sessionToken } : {}
-    const { data } = await apiClient.post('/api/v1/scheduler/configure', config, { params })
+    const { data } = await apiClient.post('/api/v1/scheduler/configure', config)
+    return data
+  },
+
+  // Smart Suggestions
+  getSuggestions: async (): Promise<OptimizationSuggestions> => {
+    const { data } = await apiClient.get('/api/v1/suggestions')
     return data
   },
 }

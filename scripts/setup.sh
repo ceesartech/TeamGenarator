@@ -192,7 +192,7 @@ EOF
     if [ ! -f "$FRONTEND_ENV" ]; then
         cat > "$FRONTEND_ENV" << EOF
 # FPL Optimizer Frontend Configuration
-VITE_API_BASE=http://localhost:8000
+VITE_API_BASE=http://localhost:8001
 EOF
         print_success "Created frontend .env file"
     else
@@ -238,7 +238,7 @@ print_usage() {
     echo "To start the backend API:"
     echo "  ./scripts/run.sh backend"
     echo "  # Or manually:"
-    echo "  cd backend/lambdas/api && uvicorn app:app --reload --port 8000"
+    echo "  cd backend/lambdas/api && uvicorn app:app --reload --port 8001"
     echo ""
     echo "To start the frontend:"
     echo "  ./scripts/run.sh frontend"
@@ -248,10 +248,10 @@ print_usage() {
     echo "To start both:"
     echo "  ./scripts/run.sh"
     echo ""
-    echo "API will be available at: http://localhost:8000"
+    echo "API will be available at: http://localhost:8001"
     echo "Frontend will be available at: http://localhost:3000"
     echo ""
-    echo "API Documentation: http://localhost:8000/docs"
+    echo "API Documentation: http://localhost:8001/docs"
     echo ""
 }
 

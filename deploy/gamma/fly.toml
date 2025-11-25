@@ -1,0 +1,81 @@
+# FPL Optimizer - Fly.io Deployment Configuration
+# https://fly.io/docs/reference/configuration/
+#
+# Deploy:
+#   flyctl launch --config deploy/gamma/fly.toml
+#   flyctl deploy --config deploy/gamma/fly.toml
+#
+# Free tier: 3 shared-cpu-1x 256MB VMs, 3GB persistent storage
+
+app = "fpl-optimizer-gamma"
+primary_region = "iad"  # Ashburn, VA (or closest to you)
+
+# =============================================================================
+# Build Configuration
+# =============================================================================
+[build]
+  dockerfile = "backend/lambdas/api/Dockerfile"
+  context = "backend"
+
+# =============================================================================
+# Environment Variables
+# =============================================================================
+[env]
+  ENV = "gamma"
+  LOG_LEVEL = "INFO"
+  LOG_FORMAT = "json"
+  DB_TYPE = "postgres"
+  DB_POSTGRES_SSL_MODE = "require"
+  STORAGE_TYPE = "s3"
+  FPL_RATE_LIMIT_PER_MINUTE = "30"
+  API_PORT = "8080"
+  API_DEBUG = "false"
+
+# =============================================================================
+# HTTP Service
+# =============================================================================
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = true
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    hard_limit = 250
+    soft_limit = 200
+
+# =============================================================================
+# Health Checks
+# =============================================================================
+[[services.http_checks]]
+  interval = 10000
+  timeout = 2000
+  grace_period = "5s"
+  method = "GET"
+  path = "/health"
+
+# =============================================================================
+# Machines Configuration
+# =============================================================================
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 256  # Free tier limit
+
+# =============================================================================
+# Postgres Database (Fly Postgres)
+# Create with: flyctl postgres create --name fpl-optimizer-db-gamma
+# Attach with: flyctl postgres attach fpl-optimizer-db-gamma
+# =============================================================================
+
+# =============================================================================
+# Persistent Storage for Models (optional)
+# Create with: flyctl volumes create fpl_models --size 1 --region iad
+# =============================================================================
+[mounts]
+  source = "fpl_models"
+  destination = "/app/models"
+

@@ -284,6 +284,43 @@ class AccountStatusResponse(BaseModel):
     last_sync: Optional[datetime] = Field(None, description="Last successful sync time")
 
 
+# ============ Cookie-Based Authentication Schemas ============
+
+class CookieAuthRequest(BaseModel):
+    """Request to authenticate using browser cookies."""
+    pl_profile: str = Field(
+        ..., 
+        description="The pl_profile cookie value from browser. "
+                    "Get this from DevTools → Application → Cookies → fantasy.premierleague.com"
+    )
+    team_id: int = Field(..., gt=0, description="Your FPL team ID")
+    csrftoken: Optional[str] = Field(
+        None, 
+        description="Optional csrftoken cookie value (improves compatibility)"
+    )
+    additional_cookies: Optional[Dict[str, str]] = Field(
+        None,
+        description="Any additional cookies from the FPL domain"
+    )
+
+
+class CookieAuthResponse(BaseModel):
+    """Response from cookie-based authentication."""
+    success: bool = Field(..., description="Whether authentication was successful")
+    session_token: str = Field(..., description="Session token for future requests")
+    team_id: int = Field(..., description="Configured team ID")
+    user_id: Optional[int] = Field(None, description="FPL user ID extracted from cookie")
+    message: str = Field(..., description="Status message")
+    
+    
+class CookieInstructions(BaseModel):
+    """Instructions for obtaining FPL cookies."""
+    steps: List[str] = Field(..., description="Step-by-step instructions")
+    required_cookies: List[str] = Field(..., description="List of required cookies")
+    optional_cookies: List[str] = Field(..., description="List of optional cookies")
+    notes: List[str] = Field(..., description="Important notes")
+
+
 # ============ Chip Strategy Schemas ============
 
 class ChipStatus(BaseModel):
@@ -363,6 +400,45 @@ class ScheduleStatus(BaseModel):
     last_run: Optional[datetime] = Field(None, description="Last run time")
     last_result: Optional[str] = Field(None, description="Last run result")
     next_deadline: Optional[datetime] = Field(None, description="Next GW deadline")
+
+
+# ============ Smart Suggestions ============
+
+class PlayerSuggestion(BaseModel):
+    """Suggestion for a player action."""
+    player_id: int = Field(..., description="Player ID")
+    name: str = Field(..., description="Player name")
+    position: str = Field(..., description="Player position")
+    club_id: int = Field(..., description="Club ID")
+    price: float = Field(..., description="Player price")
+    action: str = Field(..., description="Suggested action: keep, sell, captain_pick")
+    reason: str = Field(..., description="Reason for suggestion")
+    priority: int = Field(..., description="Priority (1 = highest)")
+
+
+class OptimizationSuggestions(BaseModel):
+    """Complete optimization suggestions based on user's team."""
+    budget: float = Field(..., description="Total budget (team value + bank)")
+    free_transfers: int = Field(..., description="Available free transfers")
+    bank: float = Field(..., description="Money in bank")
+    team_value: float = Field(..., description="Current team value")
+    
+    players_to_keep: List[PlayerSuggestion] = Field(default_factory=list, description="Players to keep")
+    players_to_sell: List[PlayerSuggestion] = Field(default_factory=list, description="Players to sell")
+    captain_picks: List[PlayerSuggestion] = Field(default_factory=list, description="Captain recommendations")
+    
+    suggested_horizon: int = Field(..., description="Suggested optimization horizon")
+    suggested_discount: float = Field(..., description="Suggested discount factor")
+    
+    recommended_transfers: int = Field(..., description="Recommended number of transfers")
+    max_hits_recommended: int = Field(..., description="Maximum hits recommended")
+    transfer_urgency: str = Field(..., description="Urgency: none, low, medium, high, critical")
+    
+    chip_to_consider: Optional[str] = Field(None, description="Chip to consider using")
+    chip_reason: Optional[str] = Field(None, description="Reason for chip recommendation")
+    
+    team_health_score: float = Field(..., ge=0, le=100, description="Team health score 0-100")
+    summary: str = Field(..., description="Overall summary")
 
 
 # ============ Health Check ============

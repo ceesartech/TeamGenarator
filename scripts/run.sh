@@ -23,7 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
 # Default ports
-BACKEND_PORT=8000
+BACKEND_PORT=8001
 FRONTEND_PORT=3000
 
 # Usage information
@@ -37,7 +37,7 @@ usage() {
     echo "  help       Show this help message"
     echo ""
     echo "Options:"
-    echo "  --backend-port PORT   Backend port (default: 8000)"
+    echo "  --backend-port PORT   Backend port (default: 8001)"
     echo "  --frontend-port PORT  Frontend port (default: 3000)"
     echo ""
 }

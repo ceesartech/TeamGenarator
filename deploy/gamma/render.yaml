@@ -1,0 +1,129 @@
+# FPL Optimizer - Render.com Deployment Configuration
+# https://render.com/docs/blueprint-spec
+#
+# Deploy: Connect your GitHub repo to Render and use this blueprint
+# Free tier: 750 hours/month for web services, 90 days for Postgres
+
+services:
+  # ==========================================================================
+  # Backend API
+  # ==========================================================================
+  - type: web
+    name: fpl-optimizer-api-gamma
+    runtime: docker
+    dockerfilePath: ./backend/lambdas/api/Dockerfile
+    dockerContext: ./backend
+    region: oregon  # or closest to you
+    plan: free  # or starter for more resources
+    healthCheckPath: /health
+    envVars:
+      - key: ENV
+        value: gamma
+      - key: LOG_LEVEL
+        value: INFO
+      - key: LOG_FORMAT
+        value: json
+      - key: DB_TYPE
+        value: postgres
+      - key: DB_POSTGRES_HOST
+        fromDatabase:
+          name: fpl-optimizer-db-gamma
+          property: host
+      - key: DB_POSTGRES_PORT
+        fromDatabase:
+          name: fpl-optimizer-db-gamma
+          property: port
+      - key: DB_POSTGRES_DB
+        fromDatabase:
+          name: fpl-optimizer-db-gamma
+          property: database
+      - key: DB_POSTGRES_USER
+        fromDatabase:
+          name: fpl-optimizer-db-gamma
+          property: user
+      - key: DB_POSTGRES_PASSWORD
+        fromDatabase:
+          name: fpl-optimizer-db-gamma
+          property: password
+      - key: DB_POSTGRES_SSL_MODE
+        value: require
+      - key: STORAGE_TYPE
+        value: s3
+      - key: FPL_RATE_LIMIT_PER_MINUTE
+        value: 30
+      - key: API_DEBUG
+        value: false
+      # AWS credentials for S3 (set in Render dashboard)
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: AWS_REGION
+        value: us-east-1
+      # FPL credentials (optional, set in Render dashboard)
+      - key: FPL_EMAIL
+        sync: false
+      - key: FPL_PASSWORD
+        sync: false
+      - key: FPL_TEAM_ID
+        sync: false
+
+  # ==========================================================================
+  # Frontend (Static Site)
+  # ==========================================================================
+  - type: web
+    name: fpl-optimizer-frontend-gamma
+    runtime: static
+    buildCommand: cd frontend/webapp && npm ci && npm run build
+    staticPublishPath: frontend/webapp/dist
+    region: oregon
+    plan: free
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: SAMEORIGIN
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_ENV
+        value: gamma
+      - key: VITE_API_BASE_URL
+        fromService:
+          name: fpl-optimizer-api-gamma
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: VITE_APP_TITLE
+        value: "FPL Optimizer (Gamma)"
+
+  # ==========================================================================
+  # Background Worker (for scheduled jobs)
+  # ==========================================================================
+  - type: worker
+    name: fpl-optimizer-worker-gamma
+    runtime: docker
+    dockerfilePath: ./deploy/gamma/Dockerfile.training
+    dockerContext: ./backend
+    region: oregon
+    plan: free
+    envVars:
+      - key: ENV
+        value: gamma
+      - key: ML_TRAINING_ENV
+        value: gamma
+      - key: ML_SAMPLE_FRACTION
+        value: 0.5
+      - key: ML_TRAINING_EPOCHS
+        value: 50
+
+databases:
+  # ==========================================================================
+  # PostgreSQL Database
+  # ==========================================================================
+  - name: fpl-optimizer-db-gamma
+    plan: free  # Free tier: 90 days, 1GB storage
+    region: oregon
+    postgresMajorVersion: 15
+    ipAllowList: []  # Allow all IPs (for simplicity in gamma)
+

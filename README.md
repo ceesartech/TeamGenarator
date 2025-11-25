@@ -14,6 +14,7 @@ Repository: **https://github.com/ceesartech/FantasyTeamGenerator**
 ## Table of Contents
 
 - [Features](#features)
+- [Environments](#environments)
 - [Architecture](#architecture)
 - [Repository Structure](#repository-structure)
 - [Prerequisites](#prerequisites)
@@ -32,6 +33,55 @@ Repository: **https://github.com/ceesartech/FantasyTeamGenerator**
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
 - [License](#license)
+
+---
+
+## Environments
+
+The system supports three deployment environments following AWS best practices:
+
+| Environment | Purpose | Infrastructure | Cost |
+|-------------|---------|----------------|------|
+| **dev** | Local development | Docker/localhost | Free |
+| **gamma** | Pre-production | Render/Railway/Fly.io | ~$0-20/mo |
+| **prod** | Production | AWS (Lambda, SageMaker) | ~$50-200/mo |
+
+### Quick Commands
+
+```bash
+# Development (local)
+make dev                    # Start both backend and frontend
+make train-ml-dev           # Train ML with 10% data
+
+# Gamma (pre-production)
+make gamma-up               # Start gamma stack with Docker
+make train-ml-gamma         # Train ML with 50% data
+
+# Production (AWS)
+make deploy-prod            # Full production deployment
+make train-ml-prod          # Trigger AWS training pipeline
+```
+
+### Configuration
+
+Environment-specific config templates are in `config/`:
+
+```bash
+cp config/env.dev .env      # For local development
+cp config/env.gamma .env    # For gamma environment
+cp config/env.prod .env     # For production
+```
+
+Key environment variables:
+
+| Variable | Description | Dev | Gamma | Prod |
+|----------|-------------|-----|-------|------|
+| `ENV` | Environment name | `dev` | `gamma` | `prod` |
+| `DB_TYPE` | Database | `local` | `postgres` | `dynamodb` |
+| `STORAGE_TYPE` | Storage | `local` | `s3` | `s3` |
+| `ML_SAMPLE_FRACTION` | Training data % | `0.1` | `0.5` | `1.0` |
+
+See [DEPLOYMENT.md](docs/DEPLOYMENT.md) for detailed deployment instructions.
 
 ---
 
@@ -171,7 +221,7 @@ This will:
 3. Install all frontend dependencies
 4. Create `.env` files with default configuration
 5. Run the test suite
-6. Start both backend (port 8000) and frontend (port 3000) servers
+6. Start both backend (port 8001) and frontend (port 3000) servers
 
 ### Individual Components
 
@@ -192,8 +242,8 @@ cd backend && python -m pytest tests/ -v
 ### API Endpoints
 
 Once running, access:
-- **API Documentation**: http://localhost:8000/docs
-- **Health Check**: http://localhost:8000/health
+- **API Documentation**: http://localhost:8001/docs
+- **Health Check**: http://localhost:8001/health
 - **Frontend**: http://localhost:3000
 
 ---

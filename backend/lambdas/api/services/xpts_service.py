@@ -46,13 +46,28 @@ class ExpectedPointsService:
     
     Supports both local and S3-based model storage, and handles model
     versioning through a simple "latest" convention.
+    
+    Model loading priority:
+    1. Local model path (if provided and exists)
+    2. Default local paths (./models/xpts/latest/, ./backend/models/xpts/latest/)
+    3. S3 bucket (if configured)
+    4. Auto-train if no model found
     """
+    
+    # Default local model paths to check
+    DEFAULT_MODEL_PATHS = [
+        "./models/xpts/latest/model.joblib",
+        "./backend/models/xpts/latest/model.joblib",
+        "../models/xpts/latest/model.joblib",
+        "../../models/xpts/latest/model.joblib",
+    ]
     
     def __init__(
         self,
         models_bucket: Optional[str] = None,
         models_prefix: str = "models/xpts/latest/",
         local_model_path: Optional[str] = None,
+        auto_train: bool = True,
     ):
         """
         Initialize the ExpectedPointsService.
@@ -61,10 +76,12 @@ class ExpectedPointsService:
             models_bucket: S3 bucket containing models (optional)
             models_prefix: S3 prefix for xPts model
             local_model_path: Local path to model file (for development)
+            auto_train: If True, automatically train if no model found
         """
         self.models_bucket = models_bucket
         self.models_prefix = models_prefix
         self.local_model_path = local_model_path
+        self.auto_train = auto_train
         self._model = None
         self._feature_names: Optional[List[str]] = None
         self._s3_client = None
@@ -80,9 +97,59 @@ class ExpectedPointsService:
         """Check if model is loaded."""
         return self._loaded and self._model is not None
     
+    def _find_local_model(self) -> Optional[str]:
+        """Find a local model file from default paths."""
+        # Check explicit path first
+        if self.local_model_path and os.path.exists(self.local_model_path):
+            return self.local_model_path
+        
+        # Check default paths
+        for path in self.DEFAULT_MODEL_PATHS:
+            if os.path.exists(path):
+                logger.info(f"Found model at default path: {path}")
+                return path
+        
+        return None
+    
+    def _train_model(self) -> bool:
+        """Train a new model if auto_train is enabled."""
+        if not self.auto_train:
+            return False
+        
+        logger.info("Auto-training xPts model...")
+        
+        try:
+            # Import training module
+            import sys
+            sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+            
+            from ml.training import train_xpts_model
+            
+            # Determine output directory
+            models_dir = "./models"
+            for parent_path in ["./backend/models", "../models", "../../models"]:
+                parent = os.path.dirname(parent_path)
+                if os.path.exists(parent):
+                    models_dir = parent_path
+                    break
+            
+            model_path = train_xpts_model(
+                output_dir=models_dir,
+                env="local",
+                fetch_data=True,
+            )
+            
+            logger.info(f"Auto-trained model saved to: {model_path}")
+            self.local_model_path = model_path
+            return True
+            
+        except Exception as e:
+            logger.error(f"Auto-training failed: {e}")
+            return False
+    
     def load_model(self, force_reload: bool = False) -> bool:
         """
-        Load the xPts model from S3 or local path.
+        Load the xPts model from local path, S3, or train if needed.
         
         Args:
             force_reload: If True, reload even if already loaded
@@ -94,15 +161,28 @@ class ExpectedPointsService:
             return True
         
         try:
-            # Try importing ML libraries
             import joblib
             
-            if self.local_model_path and os.path.exists(self.local_model_path):
-                logger.info(f"Loading model from local path: {self.local_model_path}")
-                self._model = joblib.load(self.local_model_path)
+            # Try to find local model
+            local_path = self._find_local_model()
+            
+            if local_path:
+                logger.info(f"Loading model from local path: {local_path}")
+                self._model = joblib.load(local_path)
                 self._loaded = True
+                
+                # Try to load metadata
+                metadata_path = os.path.join(os.path.dirname(local_path), "metadata.json")
+                if os.path.exists(metadata_path):
+                    import json
+                    with open(metadata_path) as f:
+                        metadata = json.load(f)
+                        self._feature_names = metadata.get("feature_names", [])
+                        logger.info(f"Loaded model metadata: {metadata.get('metrics', {})}")
+                
                 return True
             
+            # Try S3
             if self.models_bucket:
                 model_key = f"{self.models_prefix}model.joblib"
                 logger.info(f"Loading model from S3: s3://{self.models_bucket}/{model_key}")
@@ -118,23 +198,30 @@ class ExpectedPointsService:
                     
                     # Try to load feature names if available
                     try:
-                        features_key = f"{self.models_prefix}feature_names.json"
+                        features_key = f"{self.models_prefix}metadata.json"
                         features_response = self.s3_client.get_object(
                             Bucket=self.models_bucket,
                             Key=features_key
                         )
                         import json
-                        self._feature_names = json.loads(features_response["Body"].read())
+                        metadata = json.loads(features_response["Body"].read())
+                        self._feature_names = metadata.get("feature_names", [])
                     except ClientError:
-                        logger.warning("Feature names file not found, using defaults")
+                        logger.warning("Metadata file not found in S3")
                     
                     return True
                     
                 except ClientError as e:
-                    logger.error(f"Failed to load model from S3: {e}")
-                    raise ModelLoadError(f"Failed to load model from S3: {e}")
+                    logger.warning(f"Failed to load model from S3: {e}")
             
-            logger.warning("No model path configured, service will return placeholder predictions")
+            # Try auto-training
+            if self.auto_train:
+                logger.info("No model found, attempting auto-training...")
+                if self._train_model():
+                    # Retry loading after training
+                    return self.load_model(force_reload=True)
+            
+            logger.warning("No model available, will use FPL fallback predictions")
             return False
             
         except ImportError as e:
