@@ -1,8 +1,10 @@
-import os, json, boto3
-from backend.optimizer.src.fpl_opt.config import OptimizerConfig
-from backend.optimizer.src.fpl_opt.optimizer import SquadOptimizer
-from backend.optimizer.src.fpl_opt.advice import TransferAdvisor
-from backend.optimizer.src.fpl_opt.data_access import S3ParquetLoader
+import os
+import json
+import boto3
+from fpl_opt.config import OptimizerConfig
+from fpl_opt.optimizer import SquadOptimizer
+from fpl_opt.advice import TransferAdvisor
+from fpl_opt.data_access import S3ParquetLoader
 
 dynamodb = boto3.resource('dynamodb')
 TABLE = os.environ['DDB_TABLE']

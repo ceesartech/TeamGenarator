@@ -68,7 +68,7 @@ class SquadOptimizer:
         if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
             raise OptimizerException("No feasible solution!")
 
-        chosen = [self.players[i] for i in range(n) if x[i].solution_value() > 1]
+        chosen = [self.players[i] for i in range(n) if x[i].solution_value() > 0.5]
         cap_by_week: Dict[int, int] = {}
         for week in weeks:
             for i, player in enumerate(self.players):

@@ -1,0 +1,194 @@
+{
+  "Comment": "FPL Optimizer Scoring Pipeline - Ingests data, builds features, runs inference, and optimizes squad",
+  "StartAt": "IngestFPLData",
+  "States": {
+    "IngestFPLData": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${IngestLambdaArn}",
+        "Payload": {
+          "source": "scoring_pipeline",
+          "timestamp.$": "$$.Execution.StartTime"
+        }
+      },
+      "ResultSelector": {
+        "prefix.$": "$.Payload.prefix",
+        "objects.$": "$.Payload.objects"
+      },
+      "ResultPath": "$.ingest",
+      "Next": "LaunchFeatureProcessing",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ]
+    },
+    "LaunchFeatureProcessing": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${FeatureLauncherArn}",
+        "Payload": {
+          "bootstrap_key.$": "$.ingest.objects.bootstrap-static/.key",
+          "fixtures_key.$": "$.ingest.objects.fixtures.key",
+          "H": 6
+        }
+      },
+      "ResultSelector": {
+        "features_s3.$": "$.Payload.features_s3"
+      },
+      "ResultPath": "$.features",
+      "Next": "WaitForProcessing",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ]
+    },
+    "WaitForProcessing": {
+      "Type": "Wait",
+      "Seconds": 300,
+      "Comment": "Wait for SageMaker Processing job to complete",
+      "Next": "RunOptimization"
+    },
+    "RunOptimization": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${OptimizerLambdaArn}",
+        "Payload": {
+          "xpts_s3.$": "$.features.features_s3",
+          "game_week": 1,
+          "variant": "scheduled_default",
+          "budget": 100.0,
+          "horizon": 6,
+          "discount": 0.92,
+          "max_per_club": 3,
+          "positions_quota": {
+            "GK": 2,
+            "DEF": 5,
+            "MID": 5,
+            "FWD": 3
+          }
+        }
+      },
+      "ResultSelector": {
+        "status.$": "$.Payload.status",
+        "stored.$": "$.Payload.stored",
+        "objective.$": "$.Payload.result.meta.objective"
+      },
+      "ResultPath": "$.optimization",
+      "Next": "OptimizationVariants",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ]
+    },
+    "OptimizationVariants": {
+      "Type": "Parallel",
+      "Comment": "Run multiple optimization variants in parallel",
+      "Branches": [
+        {
+          "StartAt": "OptimizeAggressive",
+          "States": {
+            "OptimizeAggressive": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${OptimizerLambdaArn}",
+                "Payload": {
+                  "xpts_s3.$": "$.features.features_s3",
+                  "variant": "aggressive",
+                  "budget": 100.0,
+                  "horizon": 3,
+                  "discount": 0.98
+                }
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "OptimizeConservative",
+          "States": {
+            "OptimizeConservative": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${OptimizerLambdaArn}",
+                "Payload": {
+                  "xpts_s3.$": "$.features.features_s3",
+                  "variant": "conservative",
+                  "budget": 100.0,
+                  "horizon": 8,
+                  "discount": 0.88
+                }
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultPath": "$.variants",
+      "Next": "NotifySuccess",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ]
+    },
+    "NotifySuccess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertsTopicArn}",
+        "Message.$": "States.Format('FPL Scoring Pipeline completed successfully. Objective: {}', $.optimization.objective)",
+        "Subject": "FPL Optimizer - Scoring Pipeline Success"
+      },
+      "End": true
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertsTopicArn}",
+        "Message.$": "States.Format('FPL Scoring Pipeline FAILED: {}', $.error)",
+        "Subject": "FPL Optimizer - Scoring Pipeline FAILED"
+      },
+      "End": true
+    }
+  }
+}
+

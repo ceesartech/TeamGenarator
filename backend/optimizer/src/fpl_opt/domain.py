@@ -1,6 +1,6 @@
 from dataclasses import dataclass
-from typing import Dict, List
-from positions import Position
+from typing import Dict, List, Optional
+from .positions import Position
 
 @dataclass(frozen=True)
 class Player:

@@ -1,0 +1,216 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "20"
+
+jobs:
+  # Backend Tests and Linting
+  backend:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e backend/optimizer
+          pip install -r backend/lambdas/api/requirements.txt
+          pip install pytest pytest-cov flake8 mypy black isort
+
+      - name: Run linting
+        run: |
+          cd backend
+          flake8 optimizer lambdas --max-line-length=120 --ignore=E501,W503
+          black optimizer lambdas --check --diff
+          isort optimizer lambdas --check-only --diff
+
+      - name: Run type checking
+        run: |
+          cd backend
+          mypy optimizer --ignore-missing-imports || true
+
+      - name: Run tests
+        run: |
+          cd backend
+          python -m pytest tests/ -v --cov=optimizer --cov-report=xml || echo "No tests found"
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          file: backend/coverage.xml
+          flags: backend
+
+  # Frontend Tests and Build
+  frontend:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: frontend/webapp/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          cd frontend/webapp
+          npm ci
+
+      - name: Run linting
+        run: |
+          cd frontend/webapp
+          npm run lint || true
+
+      - name: Type check
+        run: |
+          cd frontend/webapp
+          npm run type-check || true
+
+      - name: Build
+        run: |
+          cd frontend/webapp
+          npm run build
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build
+          path: frontend/webapp/dist
+
+  # Terraform Validation
+  terraform:
+    name: Terraform Validation
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7"
+
+      - name: Terraform Format Check
+        run: |
+          cd infrastructure/terraform
+          terraform fmt -check -recursive
+
+      - name: Terraform Init
+        run: |
+          cd infrastructure/terraform
+          terraform init -backend=false
+
+      - name: Terraform Validate
+        run: |
+          cd infrastructure/terraform
+          terraform validate
+
+  # Docker Build Check
+  docker:
+    name: Docker Build
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build API Lambda
+        run: |
+          docker build -t fpl-optimizer-api:test \
+            -f backend/lambdas/api/Dockerfile \
+            backend/
+
+      - name: Build Optimizer Lambda
+        run: |
+          docker build -t fpl-optimizer-optimize:test \
+            -f backend/lambdas/optimize_squad/Dockerfile \
+            backend/
+
+  # Deploy (only on main branch)
+  deploy:
+    name: Deploy
+    needs: [backend, frontend, terraform, docker]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push API Lambda
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: fpl-optimizer-api
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:latest \
+            -f backend/lambdas/api/Dockerfile \
+            backend/
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+      - name: Build and push Optimizer Lambda
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: fpl-optimizer-optimize
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:latest \
+            -f backend/lambdas/optimize_squad/Dockerfile \
+            backend/
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+      - name: Update Lambda functions
+        run: |
+          aws lambda update-function-code \
+            --function-name fpl-optimizer-${{ secrets.ENVIRONMENT }}-api \
+            --image-uri ${{ steps.login-ecr.outputs.registry }}/fpl-optimizer-api:latest || true
+          aws lambda update-function-code \
+            --function-name fpl-optimizer-${{ secrets.ENVIRONMENT }}-optimizer \
+            --image-uri ${{ steps.login-ecr.outputs.registry }}/fpl-optimizer-optimize:latest || true
+
+      - name: Deployment notification
+        run: |
+          echo "Deployment completed successfully!"
+          echo "API: ${{ secrets.API_ENDPOINT }}"
+

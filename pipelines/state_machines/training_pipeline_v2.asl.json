@@ -1,0 +1,244 @@
+{
+  "Comment": "FPL Optimizer Training Pipeline - Trains xPts and minutes prediction models",
+  "StartAt": "PrepareTrainingData",
+  "States": {
+    "PrepareTrainingData": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${IngestLambdaArn}",
+        "Payload": {
+          "source": "training_pipeline",
+          "historical": true,
+          "seasons": ["2023-24", "2024-25"]
+        }
+      },
+      "ResultSelector": {
+        "training_data_s3.$": "$.Payload.training_data_s3"
+      },
+      "ResultPath": "$.data_prep",
+      "Next": "TrainModelsParallel",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ]
+    },
+    "TrainModelsParallel": {
+      "Type": "Parallel",
+      "Comment": "Train xPts and minutes models in parallel",
+      "Branches": [
+        {
+          "StartAt": "TrainXptsModel",
+          "States": {
+            "TrainXptsModel": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sagemaker:createTrainingJob.sync",
+              "Parameters": {
+                "TrainingJobName.$": "States.Format('fpl-xpts-{}', $$.Execution.Name)",
+                "AlgorithmSpecification": {
+                  "TrainingImage": "763104351884.dkr.ecr.${Region}.amazonaws.com/xgboost:1.7-1",
+                  "TrainingInputMode": "File"
+                },
+                "RoleArn": "${SageMakerRoleArn}",
+                "InputDataConfig": [
+                  {
+                    "ChannelName": "training",
+                    "DataSource": {
+                      "S3DataSource": {
+                        "S3DataType": "S3Prefix",
+                        "S3Uri.$": "$.data_prep.training_data_s3",
+                        "S3DataDistributionType": "FullyReplicated"
+                      }
+                    },
+                    "ContentType": "text/csv"
+                  }
+                ],
+                "OutputDataConfig": {
+                  "S3OutputPath": "${ModelsBucket}/xpts/"
+                },
+                "ResourceConfig": {
+                  "InstanceCount": 1,
+                  "InstanceType": "ml.m5.large",
+                  "VolumeSizeInGB": 30
+                },
+                "StoppingCondition": {
+                  "MaxRuntimeInSeconds": 3600
+                },
+                "HyperParameters": {
+                  "objective": "reg:squarederror",
+                  "num_round": "200",
+                  "max_depth": "6",
+                  "eta": "0.1",
+                  "subsample": "0.8",
+                  "colsample_bytree": "0.8",
+                  "min_child_weight": "3",
+                  "gamma": "0.1",
+                  "alpha": "0.1",
+                  "lambda": "1.0"
+                }
+              },
+              "ResultPath": "$.xpts_training",
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "TrainMinutesModel",
+          "States": {
+            "TrainMinutesModel": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sagemaker:createTrainingJob.sync",
+              "Parameters": {
+                "TrainingJobName.$": "States.Format('fpl-minutes-{}', $$.Execution.Name)",
+                "AlgorithmSpecification": {
+                  "TrainingImage": "763104351884.dkr.ecr.${Region}.amazonaws.com/xgboost:1.7-1",
+                  "TrainingInputMode": "File"
+                },
+                "RoleArn": "${SageMakerRoleArn}",
+                "InputDataConfig": [
+                  {
+                    "ChannelName": "training",
+                    "DataSource": {
+                      "S3DataSource": {
+                        "S3DataType": "S3Prefix",
+                        "S3Uri.$": "$.data_prep.training_data_s3",
+                        "S3DataDistributionType": "FullyReplicated"
+                      }
+                    },
+                    "ContentType": "text/csv"
+                  }
+                ],
+                "OutputDataConfig": {
+                  "S3OutputPath": "${ModelsBucket}/minutes/"
+                },
+                "ResourceConfig": {
+                  "InstanceCount": 1,
+                  "InstanceType": "ml.m5.large",
+                  "VolumeSizeInGB": 30
+                },
+                "StoppingCondition": {
+                  "MaxRuntimeInSeconds": 3600
+                },
+                "HyperParameters": {
+                  "objective": "reg:squarederror",
+                  "num_round": "150",
+                  "max_depth": "5",
+                  "eta": "0.1"
+                }
+              },
+              "ResultPath": "$.minutes_training",
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultPath": "$.training_results",
+      "Next": "EvaluateModels",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ]
+    },
+    "EvaluateModels": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${EvaluationLambdaArn}",
+        "Payload": {
+          "xpts_model.$": "$.training_results[0].xpts_training.ModelArtifacts.S3ModelArtifacts",
+          "minutes_model.$": "$.training_results[1].minutes_training.ModelArtifacts.S3ModelArtifacts"
+        }
+      },
+      "ResultSelector": {
+        "xpts_metrics.$": "$.Payload.xpts_metrics",
+        "minutes_metrics.$": "$.Payload.minutes_metrics",
+        "approved.$": "$.Payload.approved"
+      },
+      "ResultPath": "$.evaluation",
+      "Next": "CheckApproval",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ]
+    },
+    "CheckApproval": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.evaluation.approved",
+          "BooleanEquals": true,
+          "Next": "DeployModels"
+        }
+      ],
+      "Default": "NotifyRejected"
+    },
+    "DeployModels": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${DeploymentLambdaArn}",
+        "Payload": {
+          "xpts_model.$": "$.training_results[0].xpts_training.ModelArtifacts.S3ModelArtifacts",
+          "minutes_model.$": "$.training_results[1].minutes_training.ModelArtifacts.S3ModelArtifacts",
+          "target_path": "${ModelsBucket}/production/"
+        }
+      },
+      "ResultPath": "$.deployment",
+      "Next": "NotifySuccess",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailure"
+        }
+      ]
+    },
+    "NotifySuccess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertsTopicArn}",
+        "Message.$": "States.Format('FPL Training Pipeline completed. xPts MAE: {}, Minutes MAE: {}', $.evaluation.xpts_metrics.mae, $.evaluation.minutes_metrics.mae)",
+        "Subject": "FPL Optimizer - Training Pipeline Success"
+      },
+      "End": true
+    },
+    "NotifyRejected": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertsTopicArn}",
+        "Message.$": "States.Format('FPL Training Pipeline: Models did not meet quality threshold. xPts MAE: {}, Minutes MAE: {}', $.evaluation.xpts_metrics.mae, $.evaluation.minutes_metrics.mae)",
+        "Subject": "FPL Optimizer - Models Rejected"
+      },
+      "End": true
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertsTopicArn}",
+        "Message.$": "States.Format('FPL Training Pipeline FAILED: {}', $.error)",
+        "Subject": "FPL Optimizer - Training Pipeline FAILED"
+      },
+      "End": true
+    }
+  }
+}
+

@@ -153,6 +153,51 @@ _____________________________________________________________________
 _____________________________________________________________________
 
 
+## Local Development Setup
+
+The easiest way to get started with local development is using the provided scripts:
+
+```bash
+# 1. Run the setup script (installs all dependencies)
+./scripts/setup.sh
+
+# 2. Start the development servers
+./scripts/run.sh
+```
+
+This will:
+1. Create a Python virtual environment at `.venv/`
+2. Install all backend dependencies (including the optimizer package)
+3. Install all frontend dependencies
+4. Create `.env` files with default configuration
+5. Run the test suite
+6. Start both backend (port 8000) and frontend (port 3000) servers
+
+### Individual Components
+
+```bash
+# Start only the backend API
+./scripts/run.sh backend
+
+# Start only the frontend
+./scripts/run.sh frontend
+
+# Manually activate the virtual environment
+source .venv/bin/activate
+
+# Run tests
+cd backend && python -m pytest tests/ -v
+```
+
+### API Endpoints
+
+Once running, access:
+- **API Documentation**: http://localhost:8000/docs
+- **Health Check**: http://localhost:8000/health
+- **Frontend**: http://localhost:3000
+
+---
+
 ## Quickstart (TL;DR)
 ```shell
 # 1) Build & push container images (update <acct> + region)
